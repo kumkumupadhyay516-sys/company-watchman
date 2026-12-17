@@ -1,0 +1,177 @@
+import csv
+import json
+import os
+import statistics
+import urllib.error
+import urllib.request
+from collections import defaultdict
+
+
+BASELINE_DAYS = 30
+WATCH_WINDOW = 7
+
+
+def load_rows(path: str) -> list[dict]:
+    rows = []
+    with open(path, mode="r", encoding="utf-8", newline="") as f:
+        reader = csv.DictReader(f)
+        for r in reader:
+            try:
+                val = float(r["value"])
+            except (KeyError, ValueError, TypeError):
+                continue
+            rows.append({
+                "date": r.get("date", "").strip(),
+                "metric": r.get("metric", "").strip(),
+                "value": val,
+                "note": r.get("note", "").strip(),
+            })
+    return rows
+
+
+def create_github_issue(title: str, body: str) -> None:
+    token = os.environ.get("GITHUB_TOKEN")
+    repo = os.environ.get("GITHUB_REPOSITORY")
+    if not token or not repo:
+        print(f"[DRY RUN ISSUE] {title}\n{body}\n")
+        return
+
+    url = f"https://api.github.com/repos/{repo}/issues"
+    payload = json.dumps({"title": title, "body": body, "labels": ["watchman-alert"]}).encode("utf-8")
+    req = urllib.request.Request(
+        url,
+        data=payload,
+        method="POST",
+        headers={
+            "Authorization": f"Bearer {token}",
+            "Accept": "application/vnd.github+json",
+            "Content-Type": "application/json",
+            "User-Agent": "company-watchman-bot",
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            print(f"Opened issue ({resp.status}): {title}")
+    except urllib.error.HTTPError as err:
+        # Retry without custom label in case 'watchman-alert' label doesn't exist yet
+        if err.code == 422:
+            fallback_payload = json.dumps({"title": title, "body": body}).encode("utf-8")
+            req2 = urllib.request.Request(
+                url,
+                data=fallback_payload,
+                method="POST",
+                headers={
+                    "Authorization": f"Bearer {token}",
+                    "Accept": "application/vnd.github+json",
+                    "Content-Type": "application/json",
+                    "User-Agent": "company-watchman-bot",
+                },
+            )
+            with urllib.request.urlopen(req2, timeout=15) as resp2:
+                print(f"Opened issue without label ({resp2.status}): {title}")
+        else:
+            raise
+
+
+def evaluate_metric(metric: str, series: list[dict]) -> tuple[str, str] | None:
+    if len(series) <= BASELINE_DAYS:
+        return None
+
+    baseline_vals = [x["value"] for x in series[:BASELINE_DAYS]]
+    baseline_avg = statistics.mean(baseline_vals)
+    if baseline_avg == 0:
+        return None
+
+    stdev = statistics.stdev(baseline_vals) if len(baseline_vals) > 1 else 0.0
+    # Baseline floor: lower of 95% of baseline mean or mean - 1 stdev (minimum 80% of mean)
+    floor = max(baseline_avg * 0.80, min(baseline_avg * 0.95, baseline_avg - stdev))
+
+    latest = series[-1]
+    latest_val = latest["value"]
+    latest_date = latest["date"] or f"Day {len(series)}"
+    recent_notes = [x["note"] for x in series[-3:] if x["note"]]
+    clues_text = ", ".join(recent_notes) if recent_notes else "No extra notes recorded around this period."
+
+    # 1. Danger: sharp drop (>= 15% below baseline)
+    if latest_val <= baseline_avg * 0.85:
+        pct_drop = ((baseline_avg - latest_val) / baseline_avg) * 100
+        title = f"🔴 Danger Alert: {metric} dropped {pct_drop:.1f}% ({latest_date})"
+        body = (
+            f"**Metric:** `{metric}`\n"
+            f"**Date:** {latest_date}\n"
+            f"**Current Value:** {latest_val:g} vs **30-Day Baseline:** {baseline_avg:.2f}\n\n"
+            f"**Clues / Recent Notes:** {clues_text}\n\n"
+            f"**Suggested First Checks:**\n"
+            f"- Check for outages, pricing/billing issues, stockouts, or sudden traffic/user drops.\n"
+            f"- Verify whether the drop is isolated to one region, product, or segment."
+        )
+        return title, body
+
+    # 2. Watch window (7-day check once below baseline floor)
+    post_baseline = series[BASELINE_DAYS:]
+    below_indices = [i for i, item in enumerate(post_baseline) if item["value"] < floor]
+    if below_indices:
+        first_below_idx = below_indices[0]
+        days_in_watch = len(post_baseline) - first_below_idx
+        if days_in_watch == WATCH_WINDOW:
+            start_val = post_baseline[first_below_idx]["value"]
+            if latest_val >= floor:
+                status = "Better (recovered above baseline floor)"
+            elif latest_val > start_val * 1.02:
+                status = "Improving slightly, still below baseline floor"
+            elif latest_val < start_val * 0.98:
+                status = "Worse (continued decline during 7-day watch)"
+            else:
+                status = "No major change (remained below baseline floor)"
+
+            title = f"🟠 7-Day Watch Report: {metric} — {status}"
+            body = (
+                f"**Metric:** `{metric}`\n"
+                f"**Status After 7 Days:** {status}\n"
+                f"**Watch Start Value:** {start_val:g} → **Latest ({latest_date}):** {latest_val:g}\n"
+                f"**Baseline Floor:** {floor:.2f} (30-Day Avg: {baseline_avg:.2f})\n\n"
+                f"**Clues / Recent Notes:** {clues_text}\n\n"
+                f"**Recommended Action:** Review recent changes and decide whether to intervene or adjust the baseline."
+            )
+            return title, body
+
+    # 3. Early warning: still above baseline floor, but 3 consecutive daily declines
+    if len(series) >= 3:
+        v1, v2, v3 = series[-3]["value"], series[-2]["value"], series[-1]["value"]
+        if v1 > v2 > v3 and latest_val >= floor:
+            title = f"🟡 Early Warning: {metric} trending downward ({latest_date})"
+            body = (
+                f"**Metric:** `{metric}`\n"
+                f"**Date:** {latest_date}\n"
+                f"**3-Day Trend:** {v1:g} → {v2:g} → {v3:g} (still above floor of {floor:.2f})\n\n"
+                f"**Clues / Recent Notes:** {clues_text}\n\n"
+                f"**Recommended Action:** Watch closely over the next few days before a small dip becomes a bigger drop."
+            )
+            return title, body
+
+    return None
+
+
+def main() -> None:
+    data_path = os.environ.get("DATA_FILE", "data.csv")
+    if not os.path.exists(data_path):
+        data_path = "sample-data.csv"
+
+    rows = load_rows(data_path)
+    grouped: dict[str, list[dict]] = defaultdict(list)
+    for row in rows:
+        if row["metric"]:
+            grouped[row["metric"]].append(row)
+
+    triggered = 0
+    for metric, series in grouped.items():
+        alert = evaluate_metric(metric, series)
+        if alert:
+            create_github_issue(alert[0], alert[1])
+            triggered += 1
+
+    print(f"Checked {len(grouped)} metric(s). Alerts opened: {triggered}")
+
+
+if __name__ == "__main__":
+    main()
